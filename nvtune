@@ -71,13 +71,14 @@ def require_nvsmi():
 
 # ------------------------------------------------------------- NVAPI temps ----
 # nvidia-smi/NVML do not expose GPU hotspot or VRAM (memory) temperature on
-# GeForce cards. NVIDIA's Linux driver (>=555) ships libnvidia-api.so.1 which
-# provides NVAPI; its internal thermal query returns per-sensor temps. We read
-# the hotspot (index 9) and VRAM (index 15) sensors, fixed-point /256.
+# GeForce cards. NVIDIA's Linux driver ships libnvidia-api.so.1, which provides
+# NVAPI. Discover the thermal channel map first, then query the mapped hotspot
+# and memory channels. Temperatures are fixed-point values scaled by 1/256.
 # Read-only; no root needed. Silently disabled if the library is unavailable.
 
 class _NvAPI:
-    Q_INIT, Q_ENUM, Q_BUSID, Q_THERM = 0x0150e828, 0xe5ac921f, 0x1be0b8e5, 0x65fe3aad
+    Q_INIT, Q_ENUM, Q_BUSID = 0x0150e828, 0xe5ac921f, 0x1be0b8e5
+    Q_THERM_INFO, Q_THERM_STATUS = 0x0bc8163d, 0x65fe3aad
     Q_VOLT = 0x465f9bcf          # NvAPI_GPU_ClientVoltRailsGetStatus
 
     def __init__(self):
@@ -93,15 +94,52 @@ class _NvAPI:
                     raise OSError("nvapi symbol missing")
                 return p
 
-            class TH(C.Structure):
-                _pack_ = 1
-                _fields_ = [("version", C.c_uint), ("mask", C.c_int),
-                            ("values", C.c_int * 40)]
-            self.C, self.TH = C, TH
+            class ThermChannel(C.Structure):
+                _fields_ = [
+                    ("class_id", C.c_uint32),
+                    ("channel_type", C.c_uint32),
+                    ("rel_loc", C.c_uint32),
+                    ("target_gpu", C.c_uint32),
+                    ("scaling", C.c_int32),
+                    ("offset_sw", C.c_int32),
+                    ("min_temp", C.c_int32),
+                    ("max_temp", C.c_int32),
+                    ("sim_supported", C.c_uint8),
+                    ("flags", C.c_uint8),
+                    ("offset_hw", C.c_int32),
+                    ("reserved", C.c_uint8 * 28),
+                    ("data", C.c_uint8 * 16),
+                ]
+
+            class ThermChannelInfo(C.Structure):
+                _fields_ = [
+                    ("version", C.c_uint32),
+                    ("mask", C.c_int32),
+                    ("reserved", C.c_uint8 * 32),
+                    ("channels", ThermChannel * 32),
+                    ("primary_channel", C.c_uint8 * 5),
+                ]
+
+            class ThermStatus(C.Structure):
+                _fields_ = [
+                    ("version", C.c_uint32),
+                    ("mask", C.c_int32),
+                    ("reserved", C.c_uint8 * 32),
+                    ("temps", C.c_int32 * 32),
+                ]
+
+            self.C = C
+            self.ThermChannelInfo = ThermChannelInfo
+            self.ThermStatus = ThermStatus
             self._init  = C.CFUNCTYPE(C.c_int)(qi(self.Q_INIT))
             self._enum  = C.CFUNCTYPE(C.c_int, C.c_void_p, C.POINTER(C.c_uint))(qi(self.Q_ENUM))
             self._busid = C.CFUNCTYPE(C.c_int, C.c_void_p, C.POINTER(C.c_uint))(qi(self.Q_BUSID))
-            self._therm = C.CFUNCTYPE(C.c_int, C.c_void_p, C.POINTER(TH))(qi(self.Q_THERM))
+            self._therm_info = C.CFUNCTYPE(
+                C.c_int, C.c_void_p, C.POINTER(ThermChannelInfo)
+            )(qi(self.Q_THERM_INFO))
+            self._therm_status = C.CFUNCTYPE(
+                C.c_int, C.c_void_p, C.POINTER(ThermStatus)
+            )(qi(self.Q_THERM_STATUS))
             # Voltage is a bonus: if this entry point is missing the rest
             # of the class must still work, so it is bound defensively.
             try:
@@ -114,14 +152,7 @@ class _NvAPI:
             self.count = C.c_uint(0)
             if self._enum(self.handles, C.byref(self.count)) != 0 or self.count.value == 0:
                 raise OSError("EnumPhysicalGPUs failed")
-            self.ver = C.sizeof(TH) | (2 << 16)
-            mt = TH(version=self.ver, mask=1)
-            self.mask = 0x3fff
-            for bit in range(32):
-                mt.mask = 1 << bit
-                if self._therm(self.handles[0], C.byref(mt)) != 0:
-                    self.mask = mt.mask - 1
-                    break
+            self._thermal_channels = {}
             self.ok = True
         except Exception:
             self.ok = False
@@ -160,26 +191,42 @@ class _NvAPI:
         return uv / 1e6 if 400_000 <= uv <= 1_500_000 else None
 
     def temps(self, bus=None):
-        if not self.ok:
+        if not self.ok or not getattr(self, "_therm_info", None):
             return None
         C = self.C
-        h = self.handles[0]
-        if bus is not None:
-            for i in range(self.count.value):
-                b = C.c_uint(0)
-                if self._busid(self.handles[i], C.byref(b)) == 0 and b.value == bus:
-                    h = self.handles[i]
-                    break
-            else:
-                # A specific card was asked for and NVAPI does not have it.
-                # Falling back to handles[0] would report another GPU's temps.
-                return None
-        s = self.TH(version=self.ver, mask=self.mask)
-        if self._therm(h, C.byref(s)) != 0:
+        h = self._handle_for(bus)
+        if h is None:
             return None
-        hot, vr = s.values[9] // 256, s.values[15] // 256
-        return {"hotspot": hot if 0 < hot < 255 else None,
-                "vram": vr if 0 < vr < 255 else None}
+
+        key = bus if bus is not None else 0
+        channels = self._thermal_channels.get(key)
+        if channels is None:
+            info = self.ThermChannelInfo()
+            info.version = C.sizeof(self.ThermChannelInfo) | (2 << 16)
+            if self._therm_info(h, C.byref(info)) != 0:
+                self._thermal_channels[key] = False
+                return None
+            channels = (info.mask, int(info.primary_channel[1]),
+                        int(info.primary_channel[3]))
+            self._thermal_channels[key] = channels
+        if channels is False:
+            return None
+
+        mask, hot_idx, vram_idx = channels
+        status = self.ThermStatus()
+        status.version = C.sizeof(self.ThermStatus) | (2 << 16)
+        status.mask = mask
+        if self._therm_status(h, C.byref(status)) != 0:
+            return None
+
+        def read_channel(idx):
+            if idx >= 32 or not (mask & (1 << idx)):
+                return None
+            value = status.temps[idx] / 256.0
+            return value if 0 < value < 255 else None
+
+        return {"hotspot": read_channel(hot_idx),
+                "vram": read_channel(vram_idx)}
 
 _nvapi = None
 
@@ -241,6 +288,140 @@ def _num(x, default=0.0):
         return float(x)
     except (TypeError, ValueError):
         return default
+
+
+def _hwmon_name(path):
+    try:
+        return (path / "name").read_text().strip().lower()
+    except OSError:
+        return ""
+
+
+def cpu_temperature():
+    """Return the hottest CPU package/Tdie reading available from hwmon."""
+    root = Path("/sys/class/hwmon")
+    package, fallback = [], []
+    cpu_names = {"coretemp", "k10temp", "zenpower", "cpu_thermal", "cpu_temp"}
+    try:
+        hwmons = list(root.glob("hwmon*"))
+    except OSError:
+        return None
+    for hw in hwmons:
+        if _hwmon_name(hw) not in cpu_names:
+            continue
+        for inp in hw.glob("temp*_input"):
+            try:
+                number = inp.stem[4:]
+                value = int(inp.read_text().strip()) / 1000.0
+            except (OSError, ValueError):
+                continue
+            fallback.append(value)
+            label_path = hw / f"temp{number}_label"
+            try:
+                label = label_path.read_text().strip().lower()
+            except OSError:
+                label = ""
+            if any(key in label for key in ("package", "tdie", "tctl", "cpu")):
+                package.append(value)
+            elif _hwmon_name(hw) == "coretemp" and number == "1":
+                package.append(value)
+    values = package or fallback
+    return max(values) if values else None
+
+
+def _disk_hwmon_temperature(device):
+    """Find a kernel hwmon temperature sensor belonging to this block device."""
+    try:
+        block_path = str((Path("/sys/class/block") / device).resolve())
+        hwmons = Path("/sys/class/hwmon").glob("hwmon*")
+    except OSError:
+        return None
+    for hw in hwmons:
+        if _hwmon_name(hw) not in {"nvme", "drivetemp"}:
+            continue
+        try:
+            sensor_device = str((hw / "device").resolve())
+        except OSError:
+            continue
+        if sensor_device not in block_path and block_path not in sensor_device:
+            continue
+        inputs = sorted(hw.glob("temp*_input"),
+                        key=lambda p: int(p.stem[4:]) if p.stem[4:].isdigit() else 999)
+        # NVMe's composite reading is the drive-wide temperature. Ignore its
+        # optional controller/memory sensors so each disk gets one line.
+        for inp in inputs:
+            number = inp.stem[4:]
+            try:
+                label = (hw / f"temp{number}_label").read_text().strip().lower()
+            except OSError:
+                label = ""
+            if _hwmon_name(hw) != "nvme" or "composite" in label:
+                try:
+                    return int(inp.read_text().strip()) / 1000.0
+                except (OSError, ValueError):
+                    return None
+        if inputs:
+            try:
+                return int(inputs[0].read_text().strip()) / 1000.0
+            except (OSError, ValueError):
+                return None
+    return None
+
+
+def _disk_smartctl_temperature(path):
+    """Fallback for drives that expose SMART but have no hwmon driver."""
+    if not have("smartctl"):
+        return None
+    try:
+        res = subprocess.run(["smartctl", "-A", path], text=True,
+                             capture_output=True, timeout=2)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    import re
+    for line in res.stdout.splitlines():
+        low = line.lower()
+        if "temperature" not in low and "composite" not in low:
+            continue
+        # NVMe: "Temperature: 37 Celsius"; ATA SMART: raw value follows "-".
+        m = re.search(r"(?:temperature|composite)[^0-9]*(\d{1,3})", low)
+        if m:
+            value = int(m.group(1))
+            if 0 < value < 150:
+                return float(value)
+        m = re.search(r"\s-\s+(\d{1,3})(?:\s|$)", line)
+        if m:
+            value = int(m.group(1))
+            if 0 < value < 150:
+                return float(value)
+    return None
+
+
+def disk_temperature(path):
+    """Return a disk temperature, preferring the kernel's hwmon reading."""
+    real_path = os.path.realpath(path)
+    device = os.path.basename(real_path)
+    value = _disk_hwmon_temperature(device)
+    return value if value is not None else _disk_smartctl_temperature(path)
+
+
+def _host_rows(args, rich=False):
+    """Rows for optional host sensors, placed after the GPU rows."""
+    rows = []
+    if args.cpu:
+        value = cpu_temperature()
+        temp = f"{value:.0f}°C" if value is not None else "—"
+        if rich and value is not None:
+            color = "green" if value < 70 else "yellow" if value < 85 else "red"
+            temp = f"[{color}]{temp}[/]"
+        rows.append(("CPU", temp))
+    for path in args.disk:
+        value = disk_temperature(path)
+        temp = f"{value:.0f}°C" if value is not None else "—"
+        if rich and value is not None:
+            color = "green" if value < 45 else "yellow" if value < 60 else "red"
+            temp = f"[{color}]{temp}[/]"
+        rows.append((path, temp))
+    return rows
 
 # ------------------------------------------------------------------- list ----
 
@@ -306,6 +487,8 @@ def cmd_monitor(args):
                 f"{d['fan.speed']}%" if d['fan.speed'] not in ("N/A", "[N/A]") else "—",
                 d["pstate"],
             )
+        for label, temp in _host_rows(args, rich=True):
+            t.add_row(label, temp, *([""] * 11))
         return t
 
     with Live(render(), refresh_per_second=1, screen=False) as live:
@@ -319,27 +502,43 @@ def cmd_monitor(args):
 def _monitor_plain(args):
     try:
         while True:
-            d = query(args.gpu)
-            bus = _bus_of(d.get("pci.bus_id", ""))
-            nv = nvapi_temps(bus) or {}
-            hs = nv.get("hotspot")
-            vt = nv.get("vram")
-            mv = nvapi_voltage(bus)
-            extra = ""
-            if mv is not None:
-                extra += f"  {mv:.3f}V"
-            if hs is not None:
-                extra += f"  hot {hs:.0f}°C"
-            if vt is not None:
-                extra += f"  vram {vt:.0f}°C"
-            print(f"\r{d['name'].replace('NVIDIA ','')}: "
-                  f"{_num(d['temperature.gpu']):.0f}°C{extra}  "
-                  f"{_num(d['power.draw']):.0f}/{_num(d['power.limit']):.0f}W  "
-                  f"gpu {_num(d['utilization.gpu']):.0f}%  "
-                  f"core {_num(d['clocks.gr']):.0f}MHz  "
-                  f"mem {_num(d['memory.used'])/1024:.1f}/"
-                  f"{_num(d['memory.total'])/1024:.1f}G  fan {d['fan.speed']}   ",
-                  end="", flush=True)
+            headers = ("GPU", "Temp", "Hot", "Tmem", "Power", "Volt", "GPU%",
+                       "Mem%", "Core clk", "Mem clk", "VRAM", "Fan", "Pstate")
+            rows = []
+            for idx, _ in list_gpus():
+                d = query(idx)
+                bus = _bus_of(d.get("pci.bus_id", ""))
+                nv = nvapi_temps(bus) or {}
+                mv = nvapi_voltage(bus)
+                rows.append((
+                    f"{idx} {d['name'].replace('NVIDIA ', '')[:22]}",
+                    f"{_num(d['temperature.gpu']):.0f}°C",
+                    f"{nv['hotspot']:.0f}°C" if nv.get("hotspot") is not None else "—",
+                    f"{nv['vram']:.0f}°C" if nv.get("vram") is not None else "—",
+                    f"{_num(d['power.draw']):.0f}/{_num(d['power.limit']):.0f}W",
+                    f"{mv:.3f}V" if mv is not None else "—",
+                    f"{_num(d['utilization.gpu']):.0f}%",
+                    f"{_num(d['utilization.memory']):.0f}%",
+                    f"{_num(d['clocks.gr']):.0f}/{_num(d['clocks.max.gr']):.0f}",
+                    f"{_num(d['clocks.mem']) / MEM_CLOCK_RATIO:.0f}/"
+                    f"{_num(d['clocks.max.mem']) / MEM_CLOCK_RATIO:.0f}",
+                    f"{_num(d['memory.used']) / 1024:.1f}/"
+                    f"{_num(d['memory.total']) / 1024:.1f}G",
+                    f"{d['fan.speed']}%" if d['fan.speed'] not in ("N/A", "[N/A]") else "—",
+                    d["pstate"],
+                ))
+
+            for label, temp in _host_rows(args):
+                rows.append((label, temp, *([""] * 11)))
+
+            widths = [max(len(header), *(len(row[i]) for row in rows))
+                      for i, header in enumerate(headers)]
+            if sys.stdout.isatty():
+                print("\033[2J\033[H", end="")
+            print("  ".join(f"{header:>{width}}" for header, width in zip(headers, widths)))
+            print("━" * (sum(widths) + 2 * (len(widths) - 1)))
+            for row in rows:
+                print("  ".join(f"{cell:>{width}}" for cell, width in zip(row, widths)))
             time.sleep(args.interval)
     except KeyboardInterrupt:
         print()
@@ -669,6 +868,10 @@ def build_parser():
     p = argparse.ArgumentParser(prog="nvtune",
         description="MSI-Afterburner-style undervolt / monitor / OSD for NVIDIA on Linux")
     p.add_argument("-i", "--gpu", type=int, default=0, help="GPU index (default 0)")
+    p.add_argument("--cpu", action="store_true",
+                   help="show the overall CPU/package temperature in monitor")
+    p.add_argument("-d", "--disk", action="append", default=[], metavar="DEVICE",
+                   help="show a disk temperature in monitor (repeatable)")
     sub = p.add_subparsers(dest="cmd")
 
     ls = sub.add_parser("list", help="list the GPUs nvtune can drive")
@@ -676,6 +879,10 @@ def build_parser():
 
     m = sub.add_parser("monitor", help="live TUI dashboard")
     m.add_argument("--interval", type=float, default=1.0)
+    m.add_argument("--cpu", action="store_true", default=argparse.SUPPRESS,
+                   help="show the overall CPU/package temperature")
+    m.add_argument("-d", "--disk", action="append", default=argparse.SUPPRESS,
+                   help="show a disk temperature (repeat for multiple, e.g. -d /dev/sda)")
     m.set_defaults(func=cmd_monitor)
 
     s = sub.add_parser("set", help="apply individual tuning values")
@@ -733,3 +940,4 @@ def main():
 
 if __name__ == "__main__":
     main()
+
